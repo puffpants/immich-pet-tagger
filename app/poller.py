@@ -131,39 +131,58 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
         counts[k] = 0
     counts["fetched"] = 0
     counts["processed"] = 0
-    try:
-        accounts = imm.get_accounts()
-        for account in accounts:
-            if cancel and cancel.is_set():
-                log.info("Poll cycle cancelled before account %s", account.name)
-                break
+    accounts = imm.get_accounts()
+    account_errors: list[str] = []
+    scanned_accounts: list[str] = []
+    for account in accounts:
+        if cancel and cancel.is_set():
+            log.info("Poll cycle cancelled before account %s", account.name)
+            break
+        try:
             with imm.use_account(account):
                 owner_id = imm.get_owner_id(account)
                 if len(accounts) > 1 and not owner_id:
                     raise RuntimeError(
-                        f"Cannot scan Immich account '{account.name}': unable to verify its API-key owner. "
-                        "Grant user.read permission to every configured API key."
+                        f"Cannot verify this API key's owner. Grant user.read permission to the key."
                     )
                 if len(accounts) > 1:
                     configured_pets = data.load_config(dd)
                     missing_people = imm.missing_shared_pet_people(configured_pets, account)
                     if missing_people:
-                        log.error(
-                            "Skipping Immich account %s: these pet People are not shared with it "
-                            "or are not readable by its API key: %s. Share each person with at least Read access.",
-                            account.name, ", ".join(missing_people),
+                        raise RuntimeError(
+                            "These pet People are not shared with this account or are not readable: "
+                            + ", ".join(missing_people)
+                            + ". Share each person with at least Read access."
                         )
-                        continue
                 log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
                 _run_poll_cycle(
                     dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since,
                     account_suffix=imm.account_cursor_suffix(account),
                 )
-    except Exception as e:
-        data.write_poll_status(dd, {"status": "error", "ran_at": datetime.now(timezone.utc).isoformat(), "error": str(e), "counts": _persisted_counts(counts)})
-        raise
-    else:
-        data.write_poll_status(dd, {"status": "idle", "ran_at": datetime.now(timezone.utc).isoformat(), "counts": _persisted_counts(counts)})
+                scanned_accounts.append(account.name)
+        except Exception as e:
+            message = f"{account.name}: {e}"
+            account_errors.append(message)
+            log.exception("Immich account %s scan failed; continuing with remaining accounts", account.name)
+
+    if account_errors and not scanned_accounts:
+        message = "No configured Immich account could be scanned. " + "; ".join(account_errors)
+        data.write_poll_status(dd, {
+            "status": "error", "ran_at": datetime.now(timezone.utc).isoformat(),
+            "error": message, "counts": _persisted_counts(counts),
+        })
+        raise RuntimeError(message)
+
+    payload = {
+        "status": "idle",
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "counts": _persisted_counts(counts),
+    }
+    if account_errors:
+        payload["warnings"] = account_errors
+        log.warning("Poll cycle partially completed. Scanned: %s. Warnings: %s",
+                    ", ".join(scanned_accounts), "; ".join(account_errors))
+    data.write_poll_status(dd, payload)
 
 
 def _persisted_counts(counts: dict) -> dict:
