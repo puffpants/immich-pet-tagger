@@ -209,11 +209,14 @@ def wait_for_ready(timeout: float = 300) -> None:
 
 def fetch_thumbnail(asset_id: str) -> Image.Image | None:
     try:
-        r = requests.get(
-            f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
-            headers={"x-api-key": imm.IMMICH_API_KEY},
-            timeout=30,
-        )
+        # In multi-account mode the owner account is required for private asset access
+        # and subsequent write operations. The resolver fails closed if its key is absent.
+        with imm.use_asset_account(asset_id):
+            r = requests.get(
+                f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
+                headers=imm.headers(),
+                timeout=30,
+            )
         if r.status_code == 200 and r.content:
             return Image.open(io.BytesIO(r.content)).convert("RGB")
     except Exception as e:
@@ -290,11 +293,12 @@ def _benchmark_fetch_thumbnail(asset_id: str) -> Image.Image | None:
     if cached is not None:
         return Image.open(io.BytesIO(cached)).convert("RGB")
     try:
-        r = requests.get(
-            f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
-            headers={"x-api-key": imm.IMMICH_API_KEY},
-            timeout=30,
-        )
+        with imm.use_asset_account(asset_id):
+            r = requests.get(
+                f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
+                headers=imm.headers(),
+                timeout=30,
+            )
         if r.status_code == 200 and r.content:
             _lru_put(_benchmark_thumb_cache, asset_id, r.content)
             return Image.open(io.BytesIO(r.content)).convert("RGB")

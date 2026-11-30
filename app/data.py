@@ -190,18 +190,25 @@ def save_skipped_ids(ids: list[str], data_dir: Path) -> None:
 # Scan timestamp
 # ---------------------------------------------------------------------------
 
-def load_last_timestamp(data_dir: Path) -> str:
-    path = data_dir / "last_scan_timestamp.txt"
+def _last_timestamp_path(data_dir: Path, account_suffix: str | None = None) -> Path:
+    """Use the historical filename for account 1; isolate incremental cursors for added accounts."""
+    filename = "last_scan_timestamp.txt" if not account_suffix else f"last_scan_timestamp_{account_suffix}.txt"
+    return data_dir / filename
+
+
+def load_last_timestamp(data_dir: Path, account_suffix: str | None = None) -> str:
+    path = _last_timestamp_path(data_dir, account_suffix)
     default = datetime.now(timezone.utc).date().isoformat() + "T00:00:00.000Z"
     if not path.exists():
+        data_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(default + "\n", encoding="utf-8")
         return default
     val = path.read_text(encoding="utf-8").strip()
     return val if val else default
 
 
-def save_last_timestamp(ts: str, data_dir: Path) -> None:
-    _atomic_write(data_dir / "last_scan_timestamp.txt", ts.strip() + "\n")
+def save_last_timestamp(ts: str, data_dir: Path, account_suffix: str | None = None) -> None:
+    _atomic_write(_last_timestamp_path(data_dir, account_suffix), ts.strip() + "\n")
 
 
 # ---------------------------------------------------------------------------

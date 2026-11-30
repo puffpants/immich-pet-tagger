@@ -129,13 +129,60 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
     counts = live_counts if live_counts is not None else {}
     for k in ("added", "low_confidence", "unknown", "out_of_range", "already_tagged", "failed", "no_thumb"):
         counts[k] = 0
-    try:
-        _run_poll_cycle(dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since)
-    except Exception as e:
-        data.write_poll_status(dd, {"status": "error", "ran_at": datetime.now(timezone.utc).isoformat(), "error": str(e), "counts": _persisted_counts(counts)})
-        raise
-    else:
-        data.write_poll_status(dd, {"status": "idle", "ran_at": datetime.now(timezone.utc).isoformat(), "counts": _persisted_counts(counts)})
+    counts["fetched"] = 0
+    counts["processed"] = 0
+    accounts = imm.get_accounts()
+    account_errors: list[str] = []
+    scanned_accounts: list[str] = []
+    for account in accounts:
+        if cancel and cancel.is_set():
+            log.info("Poll cycle cancelled before account %s", account.name)
+            break
+        try:
+            with imm.use_account(account):
+                owner_id = imm.get_owner_id(account)
+                if len(accounts) > 1 and not owner_id:
+                    raise RuntimeError(
+                        f"Cannot verify this API key's owner. Grant user.read permission to the key."
+                    )
+                if len(accounts) > 1:
+                    configured_pets = data.load_config(dd)
+                    missing_people = imm.missing_shared_pet_people(configured_pets, account)
+                    if missing_people:
+                        raise RuntimeError(
+                            "These pet People are not shared with this account or are not readable: "
+                            + ", ".join(missing_people)
+                            + ". Share each person with at least Read access."
+                        )
+                log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
+                _run_poll_cycle(
+                    dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since,
+                    account_suffix=imm.account_cursor_suffix(account),
+                )
+                scanned_accounts.append(account.name)
+        except Exception as e:
+            message = f"{account.name}: {e}"
+            account_errors.append(message)
+            log.exception("Immich account %s scan failed; continuing with remaining accounts", account.name)
+
+    if account_errors and not scanned_accounts:
+        message = "No configured Immich account could be scanned. " + "; ".join(account_errors)
+        data.write_poll_status(dd, {
+            "status": "error", "ran_at": datetime.now(timezone.utc).isoformat(),
+            "error": message, "counts": _persisted_counts(counts),
+        })
+        raise RuntimeError(message)
+
+    payload = {
+        "status": "idle",
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "counts": _persisted_counts(counts),
+    }
+    if account_errors:
+        payload["warnings"] = account_errors
+        log.warning("Poll cycle partially completed. Scanned: %s. Warnings: %s",
+                    ", ".join(scanned_accounts), "; ".join(account_errors))
+    data.write_poll_status(dd, payload)
 
 
 def _persisted_counts(counts: dict) -> dict:
@@ -144,7 +191,11 @@ def _persisted_counts(counts: dict) -> dict:
     return {k: v for k, v in counts.items() if k != "processed"}
 
 
-def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_out=None, manual: bool = False, scan_until: str | None = None, scan_since: str | None = None) -> None:
+def _run_poll_cycle(
+    dd: Path, counts: dict, on_date=None, cancel=None, low_conf_out=None,
+    manual: bool = False, scan_until: str | None = None, scan_since: str | None = None,
+    account_suffix: str | None = None,
+) -> None:
     config = data.load_config(dd)
     if not config:
         log.warning("config.json empty or missing, no pets configured yet.")
@@ -176,7 +227,7 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
         raise RuntimeError("Could not process any reference photo, so nothing was scanned." + (f" {reason}" if reason else ""))
     names, clf, scaler = result
 
-    last_ts = scan_since if manual else data.load_last_timestamp(dd)
+    last_ts = scan_since if manual else data.load_last_timestamp(dd, account_suffix)
     log.info(f"Fetching assets taken after: {last_ts}")
 
     t0 = time.time()
@@ -191,13 +242,13 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
         # against, since a late-imported old photo can have a recent createdAt.
         assets = imm.fetch_assets_created_after(last_ts)
     log.info(f"Fetched {len(assets)} assets in {time.time()-t0:.1f}s")
-    counts["fetched"] = len(assets)
-    counts["processed"] = 0
+    counts["fetched"] = counts.get("fetched", 0) + len(assets)
+    counts.setdefault("processed", 0)
 
     if not assets:
         log.info("No new assets.")
         if not manual:
-            data.save_last_timestamp(datetime.now(timezone.utc).isoformat(), dd)
+            data.save_last_timestamp(datetime.now(timezone.utc).isoformat(), dd, account_suffix)
         return
 
     latest_ts = max((cursor_ts for _, cursor_ts, _ in assets), default=last_ts)
@@ -205,6 +256,7 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
     threshold_fallback = THRESHOLD_FALLBACK
     yolo_conf = det.YOLO_CONF
     failed_assets: set[str] = set()
+    no_thumb_before = counts.get("no_thumb", 0)
 
     def mark_failed(aid: str) -> None:
         with _count_lock:
@@ -337,10 +389,11 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
 
     # Raised before the cursor is saved, so the next cycle retries these assets.
     reason = inference.describe_model_failure(errors_before)
-    if reason and failed_assets and len(failed_assets) >= len(assets) - counts["no_thumb"]:
+    no_thumb_this_account = counts.get("no_thumb", 0) - no_thumb_before
+    if reason and failed_assets and len(failed_assets) >= len(assets) - no_thumb_this_account:
         raise RuntimeError(f"Could not process any of the {len(failed_assets)} scanned photos. {reason}")
 
     if not manual:
         next_ts = _advance_ms(latest_ts)
-        data.save_last_timestamp(next_ts, dd)
+        data.save_last_timestamp(next_ts, dd, account_suffix)
         log.info(f"Saved timestamp: {next_ts}")

@@ -39,6 +39,19 @@ async function refreshState() {
   try {
     const cfg = await api('/api/config');
     immichUrl = cfg.immich_external_url.replace(/\/$/, '');
+    const accountsEl = document.getElementById('accountsStatus');
+    if (accountsEl && Array.isArray(cfg.accounts)) {
+      accountsEl.innerHTML = cfg.accounts.map(a => {
+        const missing = Array.isArray(a.missing_people) ? a.missing_people : [];
+        const warning = missing.length > 0 || !!a.person_access_error;
+        const state = !a.connected ? 'disconnected' : (warning ? 'warning' : 'connected');
+        const email = a.email ? ' · ' + escapeHtml(a.email) : '';
+        const people = missing.length ? ' · Not shared: ' + missing.map(escapeHtml).join(', ') : '';
+        const accessError = a.person_access_error ? ' · ' + escapeHtml(a.person_access_error) : '';
+        return `<span class="account-chip ${state}"><span class="account-dot"></span>${escapeHtml(a.name)}${email}${people}${accessError}</span>`;
+      }).join('');
+      accountsEl.style.display = cfg.accounts.length > 1 ? 'flex' : 'none';
+    }
     const banner = document.getElementById('modelsBanner');
     if (cfg.models_error) {
       banner.innerHTML = '<strong>Model load failed.</strong> ' + cfg.models_error + ' On first use, yolov8n.pt (~6 MB) and the CLIP model (~350 MB) are downloaded. Ensure the container has internet access, then retry. To use offline, copy the model files to the data volume (see README).';

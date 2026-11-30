@@ -111,6 +111,7 @@ async def get_config():
         "immich_external_url": IMMICH_EXTERNAL_URL,
         "models_ready": det.is_yolo_ready() and emb.is_clip_ready(),
         "models_error": det.get_yolo_error() or emb.get_clip_error(),
+        "accounts": await asyncio.to_thread(imm.account_statuses, data.load_config(DATA_DIR)),
     }
 
 
@@ -171,18 +172,33 @@ async def _visual_search(
             log.warning(f"visual search for ref {rid} failed: {e}")
         return None
 
-    results = [r for r in await asyncio.gather(*[fetch_one(rid) for rid in sampled]) if r is not None]
-    if sampled and not results:
-        raise HTTPException(status_code=502, detail="Immich smart search failed for every reference photo, see the pet tagger logs")
-    seen: set[str] = set()
-    candidates: list[dict] = []
-    for items in results:
-        for a in items:
-            aid = a.get("id")
-            if aid and aid not in exclude and aid not in seen:
-                seen.add(aid)
-                candidates.append(a)
-    return await asyncio.to_thread(imm.drop_foreign_assets, candidates, "visual search")
+    async def search_account(account) -> list[dict] | None:
+        # Search each library with its own identity, then retain only assets owned by that
+        # identity. This keeps partner-shared assets visible without trying to write through
+        # the partner's read-only view.
+        with imm.use_account(account):
+            results = [r for r in await asyncio.gather(*[fetch_one(rid) for rid in sampled]) if r is not None]
+            if sampled and not results:
+                return None
+            candidates: list[dict] = []
+            seen: set[str] = set()
+            for items in results:
+                for a in items:
+                    aid = a.get("id")
+                    if aid and aid not in exclude and aid not in seen:
+                        seen.add(aid)
+                        candidates.append(a)
+            return await asyncio.to_thread(imm.drop_foreign_assets, candidates, "visual search")
+
+    account_results = await asyncio.gather(*(search_account(account) for account in imm.get_accounts()))
+    successful = [items for items in account_results if items is not None]
+    if sampled and not successful:
+        raise HTTPException(status_code=502, detail="Immich smart search failed for every configured account, see the pet tagger logs")
+    deduped: dict[str, dict] = {}
+    for items in successful:
+        for asset in items:
+            deduped.setdefault(asset["id"], asset)
+    return list(deduped.values())
 
 
 # ---------------------------------------------------------------------------
@@ -400,9 +416,13 @@ async def add_negatives_batch(body: PetAssets):
     ids = list(dict.fromkeys(body.asset_ids))  # de-dupe, preserve order
 
     async def asset_exists(asset_id: str) -> bool:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}", headers=imm.headers())
-        return resp.status_code == 200
+        try:
+            with imm.use_asset_account(asset_id):
+                async with httpx.AsyncClient(timeout=15) as client:
+                    resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}", headers=imm.headers())
+            return resp.status_code == 200
+        except Exception:
+            return False
 
     exists_flags = await asyncio.gather(*(asset_exists(aid) for aid in ids))
     valid_ids = [aid for aid, ok in zip(ids, exists_flags) if ok]
@@ -696,12 +716,20 @@ async def get_suggestions(name: str, limit: int = 20):
         else:
             # Ask for enough to still have results once the excluded photos are filtered out.
             body: dict = {"query": description, "size": min(1000, 60 + len(exclude)), **_pet_image_search_params(pet_cfg)}
-            resp = await client.post(f"{imm.IMMICH_URL}/api/search/smart", headers=imm.headers(), json=body)
-            if resp.status_code != 200:
-                raise HTTPException(status_code=resp.status_code, detail=resp.text)
-            all_items = resp.json().get("assets", {}).get("items", [])
-            candidates = [a for a in all_items if a["id"] not in exclude]
-            candidates = await asyncio.to_thread(imm.drop_foreign_assets, candidates, "text search")
+
+            async def search_text_account(account):
+                with imm.use_account(account):
+                    resp = await client.post(f"{imm.IMMICH_URL}/api/search/smart", headers=imm.headers(), json=body)
+                    if resp.status_code != 200:
+                        log.warning(f"text search for {account.name}: HTTP {resp.status_code}: {resp.text[:200]}")
+                        return []
+                    all_items = resp.json().get("assets", {}).get("items", [])
+                    filtered = [a for a in all_items if a.get("id") not in exclude]
+                    return await asyncio.to_thread(imm.drop_foreign_assets, filtered, "text search")
+
+            by_account = await asyncio.gather(*(search_text_account(account) for account in imm.get_accounts()))
+            candidates_by_id = {a["id"]: a for items in by_account for a in items}
+            candidates = list(candidates_by_id.values())
 
     if not candidates:
         return {"assets": []}
@@ -978,7 +1006,16 @@ async def _run_benchmark(
 
             since_iso = since + "T00:00:00.000Z"
             until_iso = f"{until}T23:59:59.999Z" if until else None
-            assets = imm.fetch_assets_in_range(since_iso, until_iso)
+            all_assets: dict[str, dict] = {}
+            for account in imm.get_accounts():
+                with imm.use_account(account):
+                    owner_id = imm.get_owner_id(account)
+                    if len(imm.get_accounts()) > 1 and not owner_id:
+                        log.warning("Skipping benchmark account %s because its owner could not be verified", account.name)
+                        continue
+                    for asset in imm.fetch_assets_in_range(since_iso, until_iso):
+                        all_assets.setdefault(asset["id"], asset)
+            assets = list(all_assets.values())
             state.benchmark_progress["total"] = len(assets)
 
             def process(a):
@@ -1074,15 +1111,22 @@ async def get_neg_candidates(limit: int = 60):
     exclude = all_ref_ids | neg_ids | skipped_ids
 
     async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            f"{imm.IMMICH_URL}/api/search/random",
-            headers=imm.headers(),
-            json={"size": 50, **imm.search_params(asset_type="IMAGE")},
-        )
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        async def random_for_account(account):
+            with imm.use_account(account):
+                resp = await client.post(
+                    f"{imm.IMMICH_URL}/api/search/random",
+                    headers=imm.headers(),
+                    json={"size": 50, **imm.search_params(asset_type="IMAGE")},
+                )
+                if resp.status_code != 200:
+                    log.warning(f"Random search for {account.name}: HTTP {resp.status_code}: {resp.text[:200]}")
+                    return []
+                items = [a for a in resp.json() if isinstance(a, dict) and a.get("id") not in exclude]
+                return await asyncio.to_thread(imm.drop_foreign_assets, items, "negative candidate search")
 
-    candidates = [a for a in resp.json() if isinstance(a, dict) and a.get("id") not in exclude]
+        per_account = await asyncio.gather(*(random_for_account(account) for account in imm.get_accounts()))
+        candidates_by_id = {a["id"]: a for items in per_account for a in items}
+        candidates = list(candidates_by_id.values())
 
     if not candidates:
         return {"assets": [], "threshold": THRESHOLD}
@@ -1393,7 +1437,8 @@ async def get_asset_crops(asset_id: str):
     """Look up one asset by ID and return its detected animal crops, so a user can
     manually add a reference or negative by pasting an Immich photo link or ID."""
     async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}", headers=imm.headers())
+        with imm.use_asset_account(asset_id):
+            resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}", headers=imm.headers())
     if resp.status_code != 200:
         raise HTTPException(status_code=404, detail="Asset not found. Check the link or ID.")
     meta = resp.json()
@@ -1412,7 +1457,8 @@ async def _grid_thumbnail(asset_id: str) -> StreamingResponse:
     """Immich's small thumbnail (about 250px) for grid tiles. The large preview size is only
     needed as a source for crops and for embedding (embedder.fetch_thumbnail)."""
     async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=thumbnail", headers=imm.headers())
+        with imm.use_asset_account(asset_id):
+            resp = await client.get(f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=thumbnail", headers=imm.headers())
     if resp.status_code != 200:
         log.warning(f"Grid thumbnail {asset_id}: Immich returned {resp.status_code}")
     return StreamingResponse(resp.aiter_bytes(), status_code=resp.status_code,

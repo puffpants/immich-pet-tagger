@@ -12,7 +12,10 @@ services:
       - "127.0.0.1:2287:8000"
     environment:
       - IMMICH_URL=http://immich-server:2283      # name of your Immich container
-      - IMMICH_API_KEY=your_api_key_here          # generate in Immich: Account Settings, API Keys. Keep this secret.
+      - IMMICH_API_KEY=your_api_key_here          # primary user's Immich API key
+      # Optional additional users; every key needs user.read to identify its owner.
+      - IMMICH_API_KEY_2=${IMMICH_API_KEY_2:-}
+      - IMMICH_ACCOUNT_NAME_2=Partner
       - IMMICH_EXTERNAL_URL=http://localhost:2283 # how your browser reaches Immich
       - TAG_NAME=immich-pet-tagger               # tag applied to every photo the tagger adds a face to, change or remove freely
       - POLL_INTERVAL=3600

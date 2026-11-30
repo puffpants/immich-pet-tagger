@@ -125,3 +125,35 @@ def test_processed_is_not_persisted_to_poll_status(tmp_path, monkeypatch):
     status = data.load_poll_status(tmp_path)
     assert status["counts"]["fetched"] == 1
     assert "processed" not in status["counts"]
+
+
+
+def test_poll_cycle_continues_when_one_account_fails(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import data
+    import immich as imm
+
+    accounts = [
+        SimpleNamespace(index=1, name="Primary", api_key="key-1"),
+        SimpleNamespace(index=2, name="Partner", api_key="key-2"),
+    ]
+    monkeypatch.setattr(imm, "get_accounts", lambda: accounts)
+    monkeypatch.setattr(imm, "get_owner_id", lambda account=None: f"owner-{(account or imm.get_current_account()).index}")
+    monkeypatch.setattr(imm, "missing_shared_pet_people", lambda config, account=None: [])
+    monkeypatch.setattr(data, "load_config", lambda dd: {"Dobby": {"person_id": "shared-person"}})
+
+    visited = []
+
+    def fake_account_scan(dd, counts, *args, account_suffix=None):
+        account = imm.get_current_account()
+        visited.append(account.name)
+        if account.index == 1:
+            raise RuntimeError("primary API temporarily unavailable")
+
+    monkeypatch.setattr(poller, "_run_poll_cycle", fake_account_scan)
+    poller.run_poll_cycle(str(tmp_path), live_counts={})
+
+    assert visited == ["Primary", "Partner"]
+    status = data.load_poll_status(tmp_path)
+    assert status["status"] == "idle"
+    assert status["warnings"] == ["Primary: primary API temporarily unavailable"]

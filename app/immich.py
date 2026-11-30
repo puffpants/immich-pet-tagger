@@ -1,10 +1,13 @@
 """Immich HTTP helpers. Sync functions are used by the poller (runs in a thread).
 Async functions are used by the API routes."""
 
+import contextvars
 import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 
 import httpx
 import requests
@@ -14,38 +17,226 @@ log = logging.getLogger("immich")
 IMMICH_URL = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/")
 IMMICH_API_KEY = os.environ.get("IMMICH_API_KEY", "")
 
-# When set, this Immich tag is applied to an asset every time a face is written to it,
-# so tagged photos can be reviewed in Immich. Empty means the feature is off.
-REVIEW_TAG = os.environ.get("TAG_NAME", "").strip()
+# Additional account keys are deliberately numbered so existing Compose files keep
+# working unchanged. Names are optional and never contain credentials.
+@dataclass
+class ImmichAccount:
+    index: int
+    name: str
+    api_key: str = field(repr=False)
+    owner_id: str | None = None
+    email: str | None = None
+    connected: bool | None = None
+    owner_warned: bool = False
 
-FACE_BOX_SIZE = 256
+_accounts_cache: list[ImmichAccount] | None = None
+_accounts_lock = threading.Lock()
+_current_account: contextvars.ContextVar[ImmichAccount | None] = contextvars.ContextVar(
+    "immich_current_account", default=None
+)
+_asset_accounts: dict[str, ImmichAccount] = {}
+_asset_accounts_lock = threading.Lock()
+
+
+def get_accounts() -> list[ImmichAccount]:
+    """Return configured accounts in stable order. IMMICH_API_KEY remains account 1."""
+    global _accounts_cache
+    if _accounts_cache is None:
+        with _accounts_lock:
+            if _accounts_cache is None:
+                accounts: list[ImmichAccount] = []
+                if IMMICH_API_KEY:
+                    accounts.append(ImmichAccount(
+                        1, os.environ.get("IMMICH_ACCOUNT_NAME", "Primary"), IMMICH_API_KEY
+                    ))
+                for index in range(2, 11):
+                    key = os.environ.get(f"IMMICH_API_KEY_{index}", "").strip()
+                    if key:
+                        name = os.environ.get(f"IMMICH_ACCOUNT_NAME_{index}", f"Account {index}")
+                        accounts.append(ImmichAccount(index, name, key))
+                if not accounts:
+                    # Preserve the old no-key behavior: API calls will return Immich's
+                    # normal authentication error rather than failing during import.
+                    accounts.append(ImmichAccount(1, "Primary", IMMICH_API_KEY))
+                _accounts_cache = accounts
+    return list(_accounts_cache)
+
+
+def get_current_account() -> ImmichAccount:
+    return _current_account.get() or get_accounts()[0]
+
+
+@contextmanager
+def use_account(account: ImmichAccount):
+    """Select an API identity for the current async task or thread."""
+    token = _current_account.set(account)
+    try:
+        yield account
+    finally:
+        _current_account.reset(token)
+
+
+def account_cursor_suffix(account: ImmichAccount | None = None) -> str | None:
+    """Keep the legacy primary cursor filename; give every extra account its own cursor."""
+    account = account or get_current_account()
+    return None if account.index == 1 else f"account_{account.index}"
+
+
+def headers(account: ImmichAccount | None = None) -> dict:
+    selected = account or get_current_account()
+    return {"x-api-key": selected.api_key, "Accept": "application/json"}
+
 
 _owner_id: str | None = None
 _owner_warned = False
 
 
-def headers() -> dict:
-    return {"x-api-key": IMMICH_API_KEY, "Accept": "application/json"}
-
-
-def get_owner_id() -> str | None:
-    """Return the user ID of the API key owner, cached after first call."""
+def get_owner_id(account: ImmichAccount | None = None) -> str | None:
+    """Return the selected API key owner's ID, cached independently per account."""
     global _owner_id, _owner_warned
-    if _owner_id is None:
-        try:
-            r = requests.get(f"{IMMICH_URL}/api/users/me", headers=headers(), timeout=10)
-            if r.status_code == 200:
-                _owner_id = r.json().get("id")
-            elif not _owner_warned:
-                # Logged once per process, this runs on every search page.
+    selected = account or get_current_account()
+    if selected.index == 1:
+        cached = _owner_id
+    else:
+        cached = selected.owner_id
+    if cached is not None:
+        return cached
+    try:
+        r = requests.get(f"{IMMICH_URL}/api/users/me", headers=headers(selected), timeout=10)
+        if r.status_code == 200:
+            owner_id = r.json().get("id")
+            selected.owner_id = owner_id
+            selected.email = r.json().get("email") or selected.email
+            selected.connected = bool(owner_id)
+            if selected.index == 1:
+                _owner_id = owner_id
+            return owner_id
+        selected.connected = False
+        warned = _owner_warned if selected.index == 1 else selected.owner_warned
+        if not warned:
+            if selected.index == 1:
                 _owner_warned = True
-                log.warning(
-                    f"Could not read the API key owner (HTTP {r.status_code}), photos owned by other users "
-                    "will NOT be skipped. Add the user.read permission to the API key."
-                )
+            else:
+                selected.owner_warned = True
+            log.warning(
+                f"Could not read the Immich account owner for {selected.name} (HTTP {r.status_code}). "
+                "Add user.read to this API key; multi-account scans skip accounts whose owner cannot be verified."
+            )
+    except Exception as e:
+        selected.connected = False
+        log.warning(f"get_owner_id failed for {selected.name}: {e}")
+    return None
+
+
+def account_statuses(config: dict | None = None) -> list[dict]:
+    """Return credential-free connection and shared-person diagnostics for the UI."""
+    statuses = []
+    for account in get_accounts():
+        owner_id = get_owner_id(account)
+        status = {
+            "index": account.index,
+            "name": account.name,
+            "email": account.email,
+            "connected": bool(owner_id),
+            "primary": account.index == 1,
+            "missing_people": [],
+            "person_access_error": None,
+        }
+        if owner_id and config:
+            try:
+                status["missing_people"] = missing_shared_pet_people(config, account)
+            except Exception as e:
+                status["person_access_error"] = str(e)
+        statuses.append(status)
+    return statuses
+
+
+def accessible_person_ids(account: ImmichAccount | None = None) -> set[str]:
+    """Return shared and owned Immich person IDs visible to an account."""
+    selected = account or get_current_account()
+    response = requests.get(
+        f"{IMMICH_URL}/api/people",
+        params={"withHidden": "true", "size": 1000},
+        headers=headers(selected),
+        timeout=20,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Could not read people for Immich account '{selected.name}' "
+            f"(HTTP {response.status_code}); grant person.read."
+        )
+    body = response.json()
+    return {
+        str(person.get("id"))
+        for person in body.get("people", [])
+        if isinstance(person, dict) and person.get("id")
+    }
+
+
+def missing_shared_pet_people(config: dict, account: ImmichAccount | None = None) -> list[str]:
+    """Return pet names whose configured Immich person is not visible to this account."""
+    people = accessible_person_ids(account)
+    return [
+        name for name, pet in config.items()
+        if pet.get("person_id") and str(pet["person_id"]) not in people
+    ]
+
+
+def cache_asset_account(asset_id: str, account: ImmichAccount | None = None) -> None:
+    selected = account or get_current_account()
+    with _asset_accounts_lock:
+        _asset_accounts[asset_id] = selected
+
+
+def account_for_asset(asset_id: str) -> ImmichAccount:
+    """Resolve an asset's owning user's API key, caching the result for later thumbnails/faces.
+
+    Partner sharing may make the asset visible to more than one key. The returned ownerId,
+    not the first successful GET, is therefore used to select the credential that can update it.
+    """
+    with _asset_accounts_lock:
+        cached = _asset_accounts.get(asset_id)
+    if cached:
+        return cached
+    accounts = get_accounts()
+    if len(accounts) == 1:
+        cache_asset_account(asset_id, accounts[0])
+        return accounts[0]
+
+    owner_id = None
+    for account in accounts:
+        try:
+            response = requests.get(
+                f"{IMMICH_URL}/api/assets/{asset_id}", headers=headers(account), timeout=15
+            )
+            if response.status_code != 200:
+                continue
+            owner_id = response.json().get("ownerId")
+            if owner_id:
+                break
         except Exception as e:
-            log.warning(f"get_owner_id failed: {e}")
-    return _owner_id
+            log.debug(f"Could not resolve owner for asset {asset_id} using {account.name}: {e}")
+    selected = next((a for a in accounts if owner_id and get_owner_id(a) == owner_id), None)
+    if selected is None:
+        raise RuntimeError(
+            f"Cannot safely update asset {asset_id}: its owner is not among configured Pet Tagger accounts "
+            "or user.read is unavailable. Add the owner's API key and user.read permission."
+        )
+    cache_asset_account(asset_id, selected)
+    return selected
+
+
+@contextmanager
+def use_asset_account(asset_id: str):
+    with use_account(account_for_asset(asset_id)):
+        yield get_current_account()
+
+
+# When set, this Immich tag is applied to an asset every time a face is written to it,
+# so tagged photos can be reviewed in Immich. Empty means the feature is off.
+REVIEW_TAG = os.environ.get("TAG_NAME", "").strip()
+
+FACE_BOX_SIZE = 256
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +257,19 @@ def get_owner_id() -> str | None:
 
 _review_tag_id: str | None = None
 _review_tag_resolved = False
+_review_tag_ids: dict[int, str | None] = {}
+_review_tag_resolved_accounts: set[int] = set()
 _review_tag_lock = threading.Lock()
+
+
+def _review_tag_is_resolved() -> bool:
+    account = get_current_account()
+    return _review_tag_resolved if account.index == 1 else account.index in _review_tag_resolved_accounts
+
+
+def _review_tag_cached_id() -> str | None:
+    account = get_current_account()
+    return _review_tag_id if account.index == 1 else _review_tag_ids.get(account.index)
 
 
 def _tag_id_from_upsert(payload) -> str | None:
@@ -86,8 +289,13 @@ def _tag_id_from_upsert(payload) -> str | None:
 def _remember_review_tag(tag_id: str | None) -> str | None:
     """Cache the outcome of a resolution attempt, success or failure."""
     global _review_tag_id, _review_tag_resolved
-    _review_tag_id = tag_id
-    _review_tag_resolved = True
+    account = get_current_account()
+    if account.index == 1:
+        _review_tag_id = tag_id
+        _review_tag_resolved = True
+    else:
+        _review_tag_ids[account.index] = tag_id
+        _review_tag_resolved_accounts.add(account.index)
     if tag_id:
         log.info(f"Review tag '{REVIEW_TAG}' -> {tag_id}")
     else:
@@ -99,11 +307,11 @@ def resolve_review_tag_id_sync() -> str | None:
     """Return the id of REVIEW_TAG, creating the tag on first use. None if disabled/failed."""
     if not REVIEW_TAG:
         return None
-    if _review_tag_resolved:
-        return _review_tag_id
+    if _review_tag_is_resolved():
+        return _review_tag_cached_id()
     with _review_tag_lock:
-        if _review_tag_resolved:
-            return _review_tag_id
+        if _review_tag_is_resolved():
+            return _review_tag_cached_id()
         try:
             r = requests.put(
                 f"{IMMICH_URL}/api/tags",
@@ -125,8 +333,8 @@ async def resolve_review_tag_id(client: httpx.AsyncClient) -> str | None:
     is no concurrent first call to collapse."""
     if not REVIEW_TAG:
         return None
-    if _review_tag_resolved:
-        return _review_tag_id
+    if _review_tag_is_resolved():
+        return _review_tag_cached_id()
     try:
         resp = await client.put(
             f"{IMMICH_URL}/api/tags",
@@ -199,21 +407,22 @@ async def remove_review_tag(client: httpx.AsyncClient, asset_id: str) -> None:
     removed the face that prompted this and must not fail because of a tagging cleanup issue."""
     if not REVIEW_TAG:
         return
-    tag_id = await resolve_review_tag_id(client)
-    if not tag_id:
-        return
     try:
-        resp = await client.request(
-            "DELETE",
-            f"{IMMICH_URL}/api/tags/{tag_id}/assets",
-            json={"ids": [asset_id]},
-            headers={**headers(), "Content-Type": "application/json"},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            log.warning(f"review tag removal on {asset_id} -> {resp.status_code}: {resp.text[:200]}")
-            return
-        _log_tag_result(asset_id, resp.json())
+        with use_asset_account(asset_id):
+            tag_id = await resolve_review_tag_id(client)
+            if not tag_id:
+                return
+            resp = await client.request(
+                "DELETE",
+                f"{IMMICH_URL}/api/tags/{tag_id}/assets",
+                json={"ids": [asset_id]},
+                headers={**headers(), "Content-Type": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                log.warning(f"review tag removal on {asset_id} -> {resp.status_code}: {resp.text[:200]}")
+                return
+            _log_tag_result(asset_id, resp.json())
     except Exception as e:
         log.warning(f"review tag removal on {asset_id} failed: {e}")
 
@@ -222,12 +431,13 @@ async def delete_face(client: httpx.AsyncClient, face_id: str, asset_id: str, un
     """Delete a face and, right here, remove its review tag. Paired in one call (mirroring
     post_face's create+apply pairing) so a caller can never delete a face and forget the tag.
     untag=False lets the caller skip removal when another pet's face still covers the asset."""
-    resp = await client.request(
-        "DELETE", f"{IMMICH_URL}/api/faces/{face_id}", headers=headers(), json={"force": True},
-    )
-    if resp.status_code in (200, 204) and untag:
-        await remove_review_tag(client, asset_id)
-    return resp.status_code
+    with use_asset_account(asset_id):
+        resp = await client.request(
+            "DELETE", f"{IMMICH_URL}/api/faces/{face_id}", headers=headers(), json={"force": True},
+        )
+        if resp.status_code in (200, 204) and untag:
+            await remove_review_tag(client, asset_id)
+        return resp.status_code
 
 
 # ---------------------------------------------------------------------------
@@ -385,14 +595,23 @@ def fetch_assets_in_range(taken_after_iso: str, taken_before_iso: str | None = N
 
 
 def drop_foreign_assets(items: list[dict], label: str) -> list[dict]:
-    """Drop assets owned by another Immich user (partner sharing). Immich search returns
-    partner photos too, but faces must only be written to the API key owner's assets, so
-    every search that feeds scans, finders or the benchmark goes through here. Without
-    user.read the owner is unknown and nothing is dropped (get_owner_id warns once)."""
+    """Keep only assets owned by the currently selected account and remember their owner key.
+
+    Immich search can return partner-shared photos. In multi-account mode each account searches
+    the shared timeline but only processes its own assets; the other owner's own scan handles
+    those photos with the credentials required to write faces. Without user.read, multi-account
+    results fail closed because ownership cannot be verified.
+    """
     owner_id = get_owner_id()
     if not owner_id:
+        if len(get_accounts()) > 1:
+            log.error(f"{label}: skipping results because this account's owner could not be verified (user.read required).")
+            return []
         return items
     kept = [a for a in items if a.get("ownerId") == owner_id]
+    for asset in kept:
+        if asset.get("id"):
+            cache_asset_account(str(asset["id"]), get_current_account())
     skipped = len(items) - len(kept)
     if skipped and not kept:
         log.warning(
@@ -422,7 +641,8 @@ def _fetch_assets(query: dict, ts_field: str, label: str, extra_field: str | Non
 def fetch_face_id_for_person(asset_id: str, person_id: str) -> str | None:
     """Return the face_id on asset_id that belongs to person_id, or None."""
     try:
-        r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
+        with use_asset_account(asset_id):
+            r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
         if r.status_code == 200:
             for face in r.json():
                 if (face.get("person") or {}).get("id") == person_id:
@@ -435,7 +655,8 @@ def fetch_face_id_for_person(asset_id: str, person_id: str) -> str | None:
 def fetch_asset_face_person_ids(asset_id: str) -> set[str]:
     """Return set of person_ids already assigned as faces on this asset."""
     try:
-        r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
+        with use_asset_account(asset_id):
+            r = requests.get(f"{IMMICH_URL}/api/faces", params={"id": asset_id}, headers=headers(), timeout=10)
         if r.status_code != 200 or not isinstance(r.json(), list):
             return set()
         return {str(f["person"]["id"]) for f in r.json() if (f.get("person") or {}).get("id")}
@@ -454,26 +675,27 @@ def post_face_sync(asset_id: str, person_id: str, bbox_norm=None, img_size=None)
         bx, by, bw, bh = 0, 0, FACE_BOX_SIZE, FACE_BOX_SIZE
         iw, ih = FACE_BOX_SIZE, FACE_BOX_SIZE
     try:
-        r = requests.post(
-            f"{IMMICH_URL}/api/faces",
-            json={"assetId": asset_id, "personId": person_id,
-                  "width": bw, "height": bh,
-                  "imageWidth": iw, "imageHeight": ih,
-                  "x": bx, "y": by},
-            headers={**headers(), "Content-Type": "application/json"},
-            timeout=30,
-        )
-        if r.status_code not in (200, 201):
-            log.warning(f"post_face {asset_id} -> {r.status_code}: {r.text[:200]}")
+        with use_asset_account(asset_id):
+            r = requests.post(
+                f"{IMMICH_URL}/api/faces",
+                json={"assetId": asset_id, "personId": person_id,
+                      "width": bw, "height": bh,
+                      "imageWidth": iw, "imageHeight": ih,
+                      "x": bx, "y": by},
+                headers={**headers(), "Content-Type": "application/json"},
+                timeout=30,
+            )
+            if r.status_code not in (200, 201):
+                log.warning(f"post_face {asset_id} -> {r.status_code}: {r.text[:200]}")
+                return None
+            apply_review_tag_sync(asset_id)
+            fr = requests.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
+            if fr.status_code == 200:
+                for face in fr.json():
+                    if (face.get("person") or {}).get("id") == person_id:
+                        return face.get("id")
+            log.warning(f"post_face: created but could not retrieve face_id for asset {asset_id}")
             return None
-        apply_review_tag_sync(asset_id)
-        fr = requests.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
-        if fr.status_code == 200:
-            for face in fr.json():
-                if (face.get("person") or {}).get("id") == person_id:
-                    return face.get("id")
-        log.warning(f"post_face: created but could not retrieve face_id for asset {asset_id}")
-        return None
     except Exception as e:
         log.error(f"post_face error: {e}")
         return None
@@ -496,26 +718,27 @@ async def post_face(client: httpx.AsyncClient, asset_id: str, person_id: str, bb
     else:
         bx, by, bw, bh = 0, 0, FACE_BOX_SIZE, FACE_BOX_SIZE
     try:
-        resp = await client.post(
-            f"{IMMICH_URL}/api/faces",
-            headers={**headers(), "Content-Type": "application/json"},
-            json={"assetId": asset_id, "personId": person_id,
-                  "width": bw, "height": bh,
-                  "imageWidth": FACE_BOX_SIZE, "imageHeight": FACE_BOX_SIZE,
-                  "x": bx, "y": by},
-            timeout=30,
-        )
-        if resp.status_code not in (200, 201):
-            log.warning(f"post_face failed {resp.status_code}: {resp.text[:200]}")
+        with use_asset_account(asset_id):
+            resp = await client.post(
+                f"{IMMICH_URL}/api/faces",
+                headers={**headers(), "Content-Type": "application/json"},
+                json={"assetId": asset_id, "personId": person_id,
+                      "width": bw, "height": bh,
+                      "imageWidth": FACE_BOX_SIZE, "imageHeight": FACE_BOX_SIZE,
+                      "x": bx, "y": by},
+                timeout=30,
+            )
+            if resp.status_code not in (200, 201):
+                log.warning(f"post_face failed {resp.status_code}: {resp.text[:200]}")
+                return None
+            await apply_review_tag(client, asset_id)
+            faces_resp = await client.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id})
+            if faces_resp.status_code == 200:
+                for face in faces_resp.json():
+                    if (face.get("person") or {}).get("id") == person_id:
+                        return face.get("id")
+            log.warning(f"post_face: created but could not retrieve face_id for asset {asset_id}")
             return None
-        await apply_review_tag(client, asset_id)
-        faces_resp = await client.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id})
-        if faces_resp.status_code == 200:
-            for face in faces_resp.json():
-                if (face.get("person") or {}).get("id") == person_id:
-                    return face.get("id")
-        log.warning(f"post_face: created but could not retrieve face_id for asset {asset_id}")
-        return None
     except Exception as e:
         log.error(f"post_face error: {e}")
         return None
@@ -524,7 +747,8 @@ async def post_face(client: httpx.AsyncClient, asset_id: str, person_id: str, bb
 async def get_existing_face_person_ids(client: httpx.AsyncClient, asset_id: str) -> set[str]:
     """Return set of person_ids already assigned as faces on this asset (async)."""
     try:
-        resp = await client.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
+        with use_asset_account(asset_id):
+            resp = await client.get(f"{IMMICH_URL}/api/faces", headers=headers(), params={"id": asset_id}, timeout=15)
         if resp.status_code == 200:
             return {f.get("person", {}).get("id") for f in resp.json() if f.get("person")}
     except Exception as e:
