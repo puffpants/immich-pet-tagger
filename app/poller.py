@@ -142,6 +142,16 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
                         f"Cannot scan Immich account '{account.name}': unable to verify its API-key owner. "
                         "Grant user.read permission to every configured API key."
                     )
+                if len(accounts) > 1:
+                    configured_pets = data.load_config(dd)
+                    missing_people = imm.missing_shared_pet_people(configured_pets, account)
+                    if missing_people:
+                        log.error(
+                            "Skipping Immich account %s: these pet People are not shared with it "
+                            "or are not readable by its API key: %s. Share each person with at least Read access.",
+                            account.name, ", ".join(missing_people),
+                        )
+                        continue
                 log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
                 _run_poll_cycle(
                     dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since,
@@ -225,6 +235,7 @@ def _run_poll_cycle(
     threshold_fallback = THRESHOLD_FALLBACK
     yolo_conf = det.YOLO_CONF
     failed_assets: set[str] = set()
+    no_thumb_before = counts.get("no_thumb", 0)
 
     def mark_failed(aid: str) -> None:
         with _count_lock:
@@ -357,7 +368,8 @@ def _run_poll_cycle(
 
     # Raised before the cursor is saved, so the next cycle retries these assets.
     reason = inference.describe_model_failure(errors_before)
-    if reason and failed_assets and len(failed_assets) >= len(assets) - counts["no_thumb"]:
+    no_thumb_this_account = counts.get("no_thumb", 0) - no_thumb_before
+    if reason and failed_assets and len(failed_assets) >= len(assets) - no_thumb_this_account:
         raise RuntimeError(f"Could not process any of the {len(failed_assets)} scanned photos. {reason}")
 
     if not manual:
