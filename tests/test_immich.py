@@ -405,3 +405,25 @@ def test_missing_shared_pet_people_reports_only_unshared_records(monkeypatch):
         "Unlinked": {"person_id": None},
     }
     assert immich.missing_shared_pet_people(config, partner) == ["Other Dog"]
+
+
+
+def test_post_face_sync_uses_asset_owner_api_key(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    monkeypatch.setattr(immich, "account_for_asset", lambda asset_id: partner)
+
+    calls = []
+
+    def fake_post(url, headers, **kw):
+        calls.append(("POST", headers["x-api-key"]))
+        return _json_response(None, status=201)
+
+    def fake_get(url, headers, **kw):
+        calls.append(("GET", headers["x-api-key"]))
+        return _json_response([{"id": "face-9", "person": {"id": "shared-dog-person"}}])
+
+    monkeypatch.setattr(immich.requests, "post", fake_post)
+    monkeypatch.setattr(immich.requests, "get", fake_get)
+
+    assert immich.post_face_sync("partner-photo", "shared-dog-person") == "face-9"
+    assert calls == [("POST", "key-partner"), ("GET", "key-partner")]
