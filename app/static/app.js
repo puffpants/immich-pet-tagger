@@ -42,9 +42,13 @@ async function refreshState() {
     const accountsEl = document.getElementById('accountsStatus');
     if (accountsEl && Array.isArray(cfg.accounts)) {
       accountsEl.innerHTML = cfg.accounts.map(a => {
-        const state = a.connected ? 'connected' : 'disconnected';
-        const detail = a.email ? ' · ' + escapeHtml(a.email) : '';
-        return `<span class="account-chip ${state}"><span class="account-dot"></span>${escapeHtml(a.name)}${detail}</span>`;
+        const missing = Array.isArray(a.missing_people) ? a.missing_people : [];
+        const warning = missing.length > 0 || !!a.person_access_error;
+        const state = !a.connected ? 'disconnected' : (warning ? 'warning' : 'connected');
+        const email = a.email ? ' · ' + escapeHtml(a.email) : '';
+        const people = missing.length ? ' · Not shared: ' + missing.map(escapeHtml).join(', ') : '';
+        const accessError = a.person_access_error ? ' · ' + escapeHtml(a.person_access_error) : '';
+        return `<span class="account-chip ${state}"><span class="account-dot"></span>${escapeHtml(a.name)}${email}${people}${accessError}</span>`;
       }).join('');
       accountsEl.style.display = cfg.accounts.length > 1 ? 'flex' : 'none';
     }
