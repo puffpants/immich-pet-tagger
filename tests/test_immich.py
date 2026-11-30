@@ -7,10 +7,16 @@ import immich
 
 @pytest.fixture(autouse=True)
 def reset_owner_id():
-    """Reset the module-level cache between tests."""
+    """Reset account and owner caches between tests."""
     immich._owner_id = None
+    immich._owner_warned = False
+    immich._accounts_cache = None
+    immich._asset_accounts.clear()
     yield
     immich._owner_id = None
+    immich._owner_warned = False
+    immich._accounts_cache = None
+    immich._asset_accounts.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +26,8 @@ def reset_review_tag():
         immich.REVIEW_TAG = ""
         immich._review_tag_id = None
         immich._review_tag_resolved = False
+        immich._review_tag_ids.clear()
+        immich._review_tag_resolved_accounts.clear()
 
     clear()
     yield
@@ -269,3 +277,100 @@ def test_drop_foreign_assets_keeps_all_when_owner_unknown(monkeypatch):
     monkeypatch.setattr(immich.requests, "get", lambda *a, **kw: _error_response())
     assets = [_make_asset("a0", "owner-A"), _make_asset("a1", "owner-B")]
     assert immich.drop_foreign_assets(assets, "test") == assets
+
+
+
+# ---------------------------------------------------------------------------
+# Multi-account configuration and asset-owner routing
+# ---------------------------------------------------------------------------
+
+def _configure_two_accounts(monkeypatch):
+    monkeypatch.setattr(immich, "IMMICH_API_KEY", "key-primary")
+    monkeypatch.setenv("IMMICH_ACCOUNT_NAME", "Wesley")
+    monkeypatch.setenv("IMMICH_API_KEY_2", "key-partner")
+    monkeypatch.setenv("IMMICH_ACCOUNT_NAME_2", "Partner")
+    immich._accounts_cache = None
+    return immich.get_accounts()
+
+
+def test_get_accounts_preserves_primary_and_reads_extra_keys(monkeypatch):
+    accounts = _configure_two_accounts(monkeypatch)
+    assert [(a.index, a.name) for a in accounts] == [(1, "Wesley"), (2, "Partner")]
+    assert [a.api_key for a in accounts] == ["key-primary", "key-partner"]
+    assert immich.account_cursor_suffix(accounts[0]) is None
+    assert immich.account_cursor_suffix(accounts[1]) == "account_2"
+
+
+def test_headers_follow_selected_account(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    assert immich.headers()["x-api-key"] == "key-primary"
+    with immich.use_account(partner):
+        assert immich.headers()["x-api-key"] == "key-partner"
+    assert immich.headers()["x-api-key"] == "key-primary"
+
+
+def test_get_owner_id_is_cached_separately_per_account(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    calls = []
+
+    def fake_get(url, headers, **kw):
+        calls.append((url, headers["x-api-key"]))
+        owner = "owner-primary" if headers["x-api-key"] == "key-primary" else "owner-partner"
+        return _ok_response(owner)
+
+    monkeypatch.setattr(immich.requests, "get", fake_get)
+    assert immich.get_owner_id(primary) == "owner-primary"
+    assert immich.get_owner_id(partner) == "owner-partner"
+    assert immich.get_owner_id(partner) == "owner-partner"
+    assert calls == [
+        (f"{immich.IMMICH_URL}/api/users/me", "key-primary"),
+        (f"{immich.IMMICH_URL}/api/users/me", "key-partner"),
+    ]
+
+
+def test_account_for_asset_uses_owner_key_not_first_readable_partner(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    calls = []
+
+    def fake_get(url, headers, **kw):
+        key = headers["x-api-key"]
+        calls.append((url, key))
+        if url.endswith("/api/assets/asset-9"):
+            # Both partner accounts can read the shared photo; ownerId is authoritative.
+            return _json_response({"id": "asset-9", "ownerId": "owner-partner"})
+        owner = "owner-primary" if key == "key-primary" else "owner-partner"
+        return _ok_response(owner)
+
+    monkeypatch.setattr(immich.requests, "get", fake_get)
+    assert immich.account_for_asset("asset-9") is partner
+    assert immich.account_for_asset("asset-9") is partner
+    assert sum(url.endswith("/api/assets/asset-9") for url, _ in calls) == 1
+
+
+def test_account_for_asset_fails_closed_when_owner_key_missing(monkeypatch):
+    _configure_two_accounts(monkeypatch)
+
+    def fake_get(url, headers, **kw):
+        if url.endswith("/api/assets/asset-404"):
+            return _json_response({"id": "asset-404", "ownerId": "unconfigured-owner"})
+        owner = "owner-primary" if headers["x-api-key"] == "key-primary" else "owner-partner"
+        return _ok_response(owner)
+
+    monkeypatch.setattr(immich.requests, "get", fake_get)
+    with pytest.raises(RuntimeError, match="owner is not among configured"):
+        immich.account_for_asset("asset-404")
+
+
+def test_drop_foreign_assets_uses_current_account_and_caches_owner(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    monkeypatch.setattr(immich, "get_owner_id", lambda account=None: (
+        "owner-partner" if (account or immich.get_current_account()).index == 2 else "owner-primary"
+    ))
+    items = [
+        {"id": "primary-asset", "ownerId": "owner-primary"},
+        {"id": "partner-asset", "ownerId": "owner-partner"},
+    ]
+    assert [a["id"] for a in immich.drop_foreign_assets(items, "test")] == ["primary-asset"]
+    with immich.use_account(partner):
+        assert [a["id"] for a in immich.drop_foreign_assets(items, "test")] == ["partner-asset"]
+    assert immich.account_for_asset("partner-asset") is partner
