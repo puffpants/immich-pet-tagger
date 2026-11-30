@@ -369,21 +369,22 @@ async def remove_review_tag(client: httpx.AsyncClient, asset_id: str) -> None:
     removed the face that prompted this and must not fail because of a tagging cleanup issue."""
     if not REVIEW_TAG:
         return
-    tag_id = await resolve_review_tag_id(client)
-    if not tag_id:
-        return
     try:
-        resp = await client.request(
-            "DELETE",
-            f"{IMMICH_URL}/api/tags/{tag_id}/assets",
-            json={"ids": [asset_id]},
-            headers={**headers(), "Content-Type": "application/json"},
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            log.warning(f"review tag removal on {asset_id} -> {resp.status_code}: {resp.text[:200]}")
-            return
-        _log_tag_result(asset_id, resp.json())
+        with use_asset_account(asset_id):
+            tag_id = await resolve_review_tag_id(client)
+            if not tag_id:
+                return
+            resp = await client.request(
+                "DELETE",
+                f"{IMMICH_URL}/api/tags/{tag_id}/assets",
+                json={"ids": [asset_id]},
+                headers={**headers(), "Content-Type": "application/json"},
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                log.warning(f"review tag removal on {asset_id} -> {resp.status_code}: {resp.text[:200]}")
+                return
+            _log_tag_result(asset_id, resp.json())
     except Exception as e:
         log.warning(f"review tag removal on {asset_id} failed: {e}")
 
