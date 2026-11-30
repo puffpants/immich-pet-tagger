@@ -45,7 +45,7 @@ Uses CLIP embeddings and a few reference photos you provide. No cloud services, 
   | `face.create` | Writing face entries (the actual tagging) |
   | `face.read` | Checking existing faces on an asset |
   | `face.delete` | Removing face entries on ref removal or pet deletion |
-  | `user.read` | Identifying the API key's owner, so photos owned by other users (partner sharing) are skipped |
+  | `user.read` | Identifying each configured API key's owner so the correct account can scan and update its own assets |
   | `tag.create` | Only with `TAG_NAME`: creating the review tag on first use |
   | `tag.asset` | Only with `TAG_NAME`: applying the review tag to tagged photos |
 
@@ -64,10 +64,19 @@ Edit the following values:
 
 ```yaml
 environment:
-  - IMMICH_URL=http://immich-server:2283     # how this container reaches Immich
-  - IMMICH_API_KEY=your_api_key_here         # generate one in Immich: Account Settings → API Keys
+  - IMMICH_URL=http://immich-server:2283      # how this container reaches Immich
+  - IMMICH_API_KEY=your_api_key_here          # primary user's API key
+  - IMMICH_ACCOUNT_NAME=You                   # optional display name
+  - IMMICH_API_KEY_2=second_users_api_key     # optional: second user's API key
+  - IMMICH_ACCOUNT_NAME_2=Partner             # optional display name for account 2
   - IMMICH_EXTERNAL_URL=http://localhost:2283 # how your browser reaches Immich (for photo links)
 ```
+
+**Multi-account setup:** add `IMMICH_API_KEY_2` (and optionally `IMMICH_ACCOUNT_NAME_2`) for the second Immich user. Further accounts use `IMMICH_API_KEY_3` through `IMMICH_API_KEY_10`; the primary account remains `IMMICH_API_KEY`, so existing single-user Compose files continue to work. Grant every configured API key `user.read` so Pet Tagger can verify asset ownership. The second and later accounts also need the asset read/view and face read/create permissions listed above; using the same permissions for all configured keys is simplest. Keep these keys private.
+
+For a pet to be tagged in photos owned by either account, share that pet's Immich **Person** with the other account in Immich's People access settings. The receiving account needs at least **Read** access to the shared person. Partner sharing alone is not enough: it grants photo visibility, while People sharing grants access to the person record used by the face assignment. Pet Tagger will only write to an asset through the API key belonging to that asset's owner.
+
+All accounts use the same pet classifier, reference photos, negatives, and web interface. Each account has its own incremental scan cursor; the existing `last_scan_timestamp.txt` remains the primary account's cursor, and additional accounts use `last_scan_timestamp_account_N.txt`. Existing `/data` content is not renamed or migrated.
 
 **Same Docker host as Immich:** use the container name as the hostname (e.g. `http://immich-server:2283`) and keep the shared network section at the bottom of the file. Find your Immich network name with `docker network ls`.
 
@@ -199,7 +208,10 @@ Want to contribute code? See [CONTRIBUTING.md](CONTRIBUTING.md).
 |---|---|---|
 | `IMMICH_URL` | `http://immich-server:2283` | Immich URL for container-to-container communication |
 | `IMMICH_EXTERNAL_URL` | `http://localhost:2283` | Immich URL as seen from your browser, used for links |
-| `IMMICH_API_KEY` | required | Immich API key |
+| `IMMICH_API_KEY` | required | Primary Immich API key (keeps the existing single-account configuration) |
+| `IMMICH_ACCOUNT_NAME` | `Primary` | Optional display name for the primary account |
+| `IMMICH_API_KEY_2` … `IMMICH_API_KEY_10` | *(unset)* | Optional API keys for additional Immich users; each account has an independent scan cursor |
+| `IMMICH_ACCOUNT_NAME_2` … `IMMICH_ACCOUNT_NAME_10` | `Account N` | Optional display names for additional accounts |
 | `TAG_NAME` | *(unset, `immich-pet-tagger` in docker-compose.yml)* | If set, this Immich tag is applied to every photo the tagger writes a face to (scans or enrolling a reference), giving you a review queue in Immich. Use `/` for a nested tag (e.g. `Pets/Review`), or remove the line to disable it. Created on first use, and removed from a photo again when its last pet face is removed. Removing it yourself in Immich is safe, Pet Tagger never reads it back. Not applied retroactively to photos tagged before it was enabled. |
 | `POLL_INTERVAL` | `3600` | Seconds between background scans. Models are loaded only during a scan and unloaded afterward to save RAM. |
 | `CLIP_MODEL_NAME` | `ViT-B-16` | CLIP model architecture, passed to `open_clip.create_model_and_transforms`. See [open_clip's pretrained list](https://github.com/mlfoundations/open_clip/blob/main/docs/pretrained.md) for valid combinations with `CLIP_PRETRAINED`. Larger models need more RAM/VRAM per `MODEL_WORKERS` thread. Embedding caches are namespaced per CLIP/YOLO model combo, so switching is safe and does not affect other models' cached data, but each new combo starts with a cold cache and re-embeds refs and assets on first use. |
