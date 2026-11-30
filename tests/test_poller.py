@@ -130,7 +130,6 @@ def test_processed_is_not_persisted_to_poll_status(tmp_path, monkeypatch):
 
 def test_poll_cycle_continues_when_one_account_fails(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from contextlib import nullcontext
     import data
     import immich as imm
 
@@ -139,7 +138,6 @@ def test_poll_cycle_continues_when_one_account_fails(tmp_path, monkeypatch):
         SimpleNamespace(index=2, name="Partner", api_key="key-2"),
     ]
     monkeypatch.setattr(imm, "get_accounts", lambda: accounts)
-    monkeypatch.setattr(imm, "use_account", lambda account: nullcontext(account))
     monkeypatch.setattr(imm, "get_owner_id", lambda account=None: f"owner-{(account or imm.get_current_account()).index}")
     monkeypatch.setattr(imm, "missing_shared_pet_people", lambda config, account=None: [])
     monkeypatch.setattr(data, "load_config", lambda dd: {"Dobby": {"person_id": "shared-person"}})
