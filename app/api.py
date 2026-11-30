@@ -1111,15 +1111,22 @@ async def get_neg_candidates(limit: int = 60):
     exclude = all_ref_ids | neg_ids | skipped_ids
 
     async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(
-            f"{imm.IMMICH_URL}/api/search/random",
-            headers=imm.headers(),
-            json={"size": 50, **imm.search_params(asset_type="IMAGE")},
-        )
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        async def random_for_account(account):
+            with imm.use_account(account):
+                resp = await client.post(
+                    f"{imm.IMMICH_URL}/api/search/random",
+                    headers=imm.headers(),
+                    json={"size": 50, **imm.search_params(asset_type="IMAGE")},
+                )
+                if resp.status_code != 200:
+                    log.warning(f"Random search for {account.name}: HTTP {resp.status_code}: {resp.text[:200]}")
+                    return []
+                items = [a for a in resp.json() if isinstance(a, dict) and a.get("id") not in exclude]
+                return await asyncio.to_thread(imm.drop_foreign_assets, items, "negative candidate search")
 
-    candidates = [a for a in resp.json() if isinstance(a, dict) and a.get("id") not in exclude]
+        per_account = await asyncio.gather(*(random_for_account(account) for account in imm.get_accounts()))
+        candidates_by_id = {a["id"]: a for items in per_account for a in items}
+        candidates = list(candidates_by_id.values())
 
     if not candidates:
         return {"assets": [], "threshold": THRESHOLD}
