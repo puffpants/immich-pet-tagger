@@ -166,7 +166,6 @@ def account_for_asset(asset_id: str) -> ImmichAccount:
         return accounts[0]
 
     owner_id = None
-    fallback = None
     for account in accounts:
         try:
             response = requests.get(
@@ -174,14 +173,17 @@ def account_for_asset(asset_id: str) -> ImmichAccount:
             )
             if response.status_code != 200:
                 continue
-            fallback = fallback or account
             owner_id = response.json().get("ownerId")
             if owner_id:
                 break
         except Exception as e:
             log.debug(f"Could not resolve owner for asset {asset_id} using {account.name}: {e}")
     selected = next((a for a in accounts if owner_id and get_owner_id(a) == owner_id), None)
-    selected = selected or fallback or get_current_account()
+    if selected is None:
+        raise RuntimeError(
+            f"Cannot safely update asset {asset_id}: its owner is not among configured Pet Tagger accounts "
+            "or user.read is unavailable. Add the owner's API key and user.read permission."
+        )
     cache_asset_account(asset_id, selected)
     return selected
 
@@ -390,12 +392,13 @@ async def delete_face(client: httpx.AsyncClient, face_id: str, asset_id: str, un
     """Delete a face and, right here, remove its review tag. Paired in one call (mirroring
     post_face's create+apply pairing) so a caller can never delete a face and forget the tag.
     untag=False lets the caller skip removal when another pet's face still covers the asset."""
-    resp = await client.request(
-        "DELETE", f"{IMMICH_URL}/api/faces/{face_id}", headers=headers(), json={"force": True},
-    )
-    if resp.status_code in (200, 204) and untag:
-        await remove_review_tag(client, asset_id)
-    return resp.status_code
+    with use_asset_account(asset_id):
+        resp = await client.request(
+            "DELETE", f"{IMMICH_URL}/api/faces/{face_id}", headers=headers(), json={"force": True},
+        )
+        if resp.status_code in (200, 204) and untag:
+            await remove_review_tag(client, asset_id)
+        return resp.status_code
 
 
 # ---------------------------------------------------------------------------
