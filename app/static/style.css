@@ -179,3 +179,5 @@ body { font-family: 'SF Pro Display','Segoe UI',system-ui,sans-serif; background
 }
 .account-chip.connected .account-dot { background: #2e9b66; }
 .account-chip.disconnected .account-dot { background: #c44d4d; }
+
+.account-chip.warning .account-dot { background: #c28a32; }
