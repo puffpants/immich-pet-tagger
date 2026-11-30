@@ -595,10 +595,13 @@ def fetch_assets_in_range(taken_after_iso: str, taken_before_iso: str | None = N
 
 
 def drop_foreign_assets(items: list[dict], label: str) -> list[dict]:
-    """Drop assets owned by another Immich user (partner sharing). Immich search returns
-    partner photos too, but faces must only be written to the API key owner's assets, so
-    every search that feeds scans, finders or the benchmark goes through here. Without
-    user.read the owner is unknown and nothing is dropped (get_owner_id warns once)."""
+    """Keep only assets owned by the currently selected account and remember their owner key.
+
+    Immich search can return partner-shared photos. In multi-account mode each account searches
+    the shared timeline but only processes its own assets; the other owner's own scan handles
+    those photos with the credentials required to write faces. Without user.read, multi-account
+    results fail closed because ownership cannot be verified.
+    """
     owner_id = get_owner_id()
     if not owner_id:
         if len(get_accounts()) > 1:
