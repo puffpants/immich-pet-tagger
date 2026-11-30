@@ -37,6 +37,7 @@ Uses CLIP embeddings and a few reference photos you provide. No cloud services, 
   |---|---|
   | `asset.read` | Search results and asset metadata |
   | `asset.view` | Loading thumbnails |
+  | `asset.update` | Required by Immich v3.4+ to write a face to an owned asset |
   | `person.create` | Creating a new pet as a person in Immich |
   | `person.read` | Reading existing persons and thumbnails |
   | `person.update` | Renaming a pet |
@@ -72,7 +73,7 @@ environment:
   - IMMICH_EXTERNAL_URL=http://localhost:2283 # how your browser reaches Immich (for photo links)
 ```
 
-**Multi-account setup:** add `IMMICH_API_KEY_2` (and optionally `IMMICH_ACCOUNT_NAME_2`) for the second Immich user. Further accounts use `IMMICH_API_KEY_3` through `IMMICH_API_KEY_10`; the primary account remains `IMMICH_API_KEY`, so existing single-user Compose files continue to work. Grant every configured API key `user.read` so Pet Tagger can verify asset ownership. The second and later accounts also need the asset read/view, person.read, and face read/create permissions listed above; using the same permissions for all configured keys is simplest. Keep these keys private.
+**Multi-account setup:** add `IMMICH_API_KEY_2` (and optionally `IMMICH_ACCOUNT_NAME_2`) for the second Immich user. Further accounts use `IMMICH_API_KEY_3` through `IMMICH_API_KEY_10`; the primary account remains `IMMICH_API_KEY`, so existing single-user Compose files continue to work. Grant every configured API key `user.read` so Pet Tagger can verify asset ownership. The second and later accounts also need `asset.read`, `asset.view`, `asset.update`, `person.read`, `face.read`, and `face.create`; if `TAG_NAME` is set, they also need `tag.create` and `tag.asset`. Using the same permissions for all configured keys is simplest. Keep these keys private.
 
 For a pet to be tagged in photos owned by either account, share that pet's Immich **Person** with the other account in Immich's People access settings. The receiving account needs at least **Read** access to the shared person. Partner sharing alone is not enough: it grants photo visibility, while People sharing grants access to the person record used by the face assignment. Pet Tagger will only write to an asset through the API key belonging to that asset's owner.
 
