@@ -374,3 +374,34 @@ def test_drop_foreign_assets_uses_current_account_and_caches_owner(monkeypatch):
     with immich.use_account(partner):
         assert [a["id"] for a in immich.drop_foreign_assets(items, "test")] == ["partner-asset"]
     assert immich.account_for_asset("partner-asset") is partner
+
+
+
+def test_accessible_person_ids_includes_shared_people(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    calls = []
+
+    def fake_get(url, params, headers, **kw):
+        calls.append((url, params, headers["x-api-key"]))
+        return _json_response({
+            "people": [{"id": "shared-person"}, {"id": "owned-person"}, {"name": "unnamed"}]
+        })
+
+    monkeypatch.setattr(immich.requests, "get", fake_get)
+    assert immich.accessible_person_ids(partner) == {"shared-person", "owned-person"}
+    assert calls == [(
+        f"{immich.IMMICH_URL}/api/people",
+        {"withHidden": "true", "size": 1000},
+        "key-partner",
+    )]
+
+
+def test_missing_shared_pet_people_reports_only_unshared_records(monkeypatch):
+    primary, partner = _configure_two_accounts(monkeypatch)
+    monkeypatch.setattr(immich, "accessible_person_ids", lambda account=None: {"shared-person"})
+    config = {
+        "Dobby": {"person_id": "shared-person"},
+        "Other Dog": {"person_id": "private-person"},
+        "Unlinked": {"person_id": None},
+    }
+    assert immich.missing_shared_pet_people(config, partner) == ["Other Dog"]
