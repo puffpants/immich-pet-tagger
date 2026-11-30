@@ -293,11 +293,12 @@ def _benchmark_fetch_thumbnail(asset_id: str) -> Image.Image | None:
     if cached is not None:
         return Image.open(io.BytesIO(cached)).convert("RGB")
     try:
-        r = requests.get(
-            f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
-            headers={"x-api-key": imm.IMMICH_API_KEY},
-            timeout=30,
-        )
+        with imm.use_asset_account(asset_id):
+            r = requests.get(
+                f"{imm.IMMICH_URL}/api/assets/{asset_id}/thumbnail?size=preview",
+                headers=imm.headers(),
+                timeout=30,
+            )
         if r.status_code == 200 and r.content:
             _lru_put(_benchmark_thumb_cache, asset_id, r.content)
             return Image.open(io.BytesIO(r.content)).convert("RGB")
