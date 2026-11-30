@@ -144,6 +144,37 @@ def account_statuses() -> list[dict]:
     return statuses
 
 
+def accessible_person_ids(account: ImmichAccount | None = None) -> set[str]:
+    """Return shared and owned Immich person IDs visible to an account."""
+    selected = account or get_current_account()
+    response = requests.get(
+        f"{IMMICH_URL}/api/people",
+        params={"withHidden": "true", "size": 1000},
+        headers=headers(selected),
+        timeout=20,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Could not read people for Immich account '{selected.name}' "
+            f"(HTTP {response.status_code}); grant person.read."
+        )
+    body = response.json()
+    return {
+        str(person.get("id"))
+        for person in body.get("people", [])
+        if isinstance(person, dict) and person.get("id")
+    }
+
+
+def missing_shared_pet_people(config: dict, account: ImmichAccount | None = None) -> list[str]:
+    """Return pet names whose configured Immich person is not visible to this account."""
+    people = accessible_person_ids(account)
+    return [
+        name for name, pet in config.items()
+        if pet.get("person_id") and str(pet["person_id"]) not in people
+    ]
+
+
 def cache_asset_account(asset_id: str, account: ImmichAccount | None = None) -> None:
     selected = account or get_current_account()
     with _asset_accounts_lock:
