@@ -130,7 +130,23 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
     for k in ("added", "low_confidence", "unknown", "out_of_range", "already_tagged", "failed", "no_thumb"):
         counts[k] = 0
     try:
-        _run_poll_cycle(dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since)
+        accounts = imm.get_accounts()
+        for account in accounts:
+            if cancel and cancel.is_set():
+                log.info("Poll cycle cancelled before account %s", account.name)
+                break
+            with imm.use_account(account):
+                owner_id = imm.get_owner_id(account)
+                if len(accounts) > 1 and not owner_id:
+                    raise RuntimeError(
+                        f"Cannot scan Immich account '{account.name}': unable to verify its API-key owner. "
+                        "Grant user.read permission to every configured API key."
+                    )
+                log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
+                _run_poll_cycle(
+                    dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since,
+                    account_suffix=imm.account_cursor_suffix(account),
+                )
     except Exception as e:
         data.write_poll_status(dd, {"status": "error", "ran_at": datetime.now(timezone.utc).isoformat(), "error": str(e), "counts": _persisted_counts(counts)})
         raise
@@ -144,7 +160,11 @@ def _persisted_counts(counts: dict) -> dict:
     return {k: v for k, v in counts.items() if k != "processed"}
 
 
-def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_out=None, manual: bool = False, scan_until: str | None = None, scan_since: str | None = None) -> None:
+def _run_poll_cycle(
+    dd: Path, counts: dict, on_date=None, cancel=None, low_conf_out=None,
+    manual: bool = False, scan_until: str | None = None, scan_since: str | None = None,
+    account_suffix: str | None = None,
+) -> None:
     config = data.load_config(dd)
     if not config:
         log.warning("config.json empty or missing, no pets configured yet.")
@@ -176,7 +196,7 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
         raise RuntimeError("Could not process any reference photo, so nothing was scanned." + (f" {reason}" if reason else ""))
     names, clf, scaler = result
 
-    last_ts = scan_since if manual else data.load_last_timestamp(dd)
+    last_ts = scan_since if manual else data.load_last_timestamp(dd, account_suffix)
     log.info(f"Fetching assets taken after: {last_ts}")
 
     t0 = time.time()
@@ -191,13 +211,13 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
         # against, since a late-imported old photo can have a recent createdAt.
         assets = imm.fetch_assets_created_after(last_ts)
     log.info(f"Fetched {len(assets)} assets in {time.time()-t0:.1f}s")
-    counts["fetched"] = len(assets)
-    counts["processed"] = 0
+    counts["fetched"] = counts.get("fetched", 0) + len(assets)
+    counts.setdefault("processed", 0)
 
     if not assets:
         log.info("No new assets.")
         if not manual:
-            data.save_last_timestamp(datetime.now(timezone.utc).isoformat(), dd)
+            data.save_last_timestamp(datetime.now(timezone.utc).isoformat(), dd, account_suffix)
         return
 
     latest_ts = max((cursor_ts for _, cursor_ts, _ in assets), default=last_ts)
@@ -342,5 +362,5 @@ def _run_poll_cycle(dd: Path, counts: dict, on_date=None, cancel=None, low_conf_
 
     if not manual:
         next_ts = _advance_ms(latest_ts)
-        data.save_last_timestamp(next_ts, dd)
+        data.save_last_timestamp(next_ts, dd, account_suffix)
         log.info(f"Saved timestamp: {next_ts}")
