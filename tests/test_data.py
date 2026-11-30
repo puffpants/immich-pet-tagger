@@ -167,3 +167,18 @@ def test_load_pet_asset_ids_deduplicates(tmp_path):
     data.save_pet_refs("cat", refs, tmp_path)
     result = data.load_pet_asset_ids("cat", tmp_path)
     assert result == ["a1", "a2"]
+
+
+
+def test_account_scan_timestamps_are_independent(tmp_path):
+    import data
+
+    primary = "2026-01-01T00:00:00.001Z"
+    partner = "2026-02-02T00:00:00.002Z"
+    data.save_last_timestamp(primary, tmp_path)
+    data.save_last_timestamp(partner, tmp_path, "account_2")
+
+    assert data.load_last_timestamp(tmp_path) == primary
+    assert data.load_last_timestamp(tmp_path, "account_2") == partner
+    assert (tmp_path / "last_scan_timestamp.txt").exists()
+    assert (tmp_path / "last_scan_timestamp_account_2.txt").exists()
