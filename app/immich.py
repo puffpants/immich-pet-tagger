@@ -128,19 +128,26 @@ def get_owner_id(account: ImmichAccount | None = None) -> str | None:
     return None
 
 
-def account_statuses() -> list[dict]:
-    """Return safe, credential-free account diagnostics for the existing web UI."""
+def account_statuses(config: dict | None = None) -> list[dict]:
+    """Return credential-free connection and shared-person diagnostics for the UI."""
     statuses = []
     for account in get_accounts():
         owner_id = get_owner_id(account)
-        statuses.append({
+        status = {
             "index": account.index,
             "name": account.name,
             "email": account.email,
-            "owner_id": owner_id,
             "connected": bool(owner_id),
             "primary": account.index == 1,
-        })
+            "missing_people": [],
+            "person_access_error": None,
+        }
+        if owner_id and config:
+            try:
+                status["missing_people"] = missing_shared_pet_people(config, account)
+            except Exception as e:
+                status["person_access_error"] = str(e)
+        statuses.append(status)
     return statuses
 
 
