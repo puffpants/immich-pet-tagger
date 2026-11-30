@@ -111,7 +111,7 @@ async def get_config():
         "immich_external_url": IMMICH_EXTERNAL_URL,
         "models_ready": det.is_yolo_ready() and emb.is_clip_ready(),
         "models_error": det.get_yolo_error() or emb.get_clip_error(),
-        "accounts": await asyncio.to_thread(imm.account_statuses),
+        "accounts": await asyncio.to_thread(imm.account_statuses, data.load_config(DATA_DIR)),
     }
 
 
