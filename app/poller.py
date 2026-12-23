@@ -127,12 +127,13 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
     data.write_poll_status(dd, {"status": "running", "started_at": now})
 
     counts = live_counts if live_counts is not None else {}
-    for k in ("added", "low_confidence", "unknown", "out_of_range", "already_tagged", "failed", "no_thumb"):
+    for k in ("added", "low_confidence", "unknown", "out_of_range", "already_tagged", "failed", "no_thumb", "person_access_skipped"):
         counts[k] = 0
     counts["fetched"] = 0
     counts["processed"] = 0
     accounts = imm.get_accounts()
     account_errors: list[str] = []
+    account_warnings: list[str] = []
     scanned_accounts: list[str] = []
     for account in accounts:
         if cancel and cancel.is_set():
@@ -141,23 +142,46 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
         try:
             with imm.use_account(account):
                 owner_id = imm.get_owner_id(account)
-                if len(accounts) > 1 and not owner_id:
-                    raise RuntimeError(
-                        f"Cannot verify this API key's owner. Grant user.read permission to the key."
-                    )
+                accessible_person_ids = None
                 if len(accounts) > 1:
-                    configured_pets = data.load_config(dd)
-                    missing_people = imm.missing_shared_pet_people(configured_pets, account)
-                    if missing_people:
+                    if not owner_id:
                         raise RuntimeError(
-                            "These pet People are not shared with this account or are not readable: "
-                            + ", ".join(missing_people)
-                            + ". Share each person with at least Read access."
+                            "Cannot verify this API key's owner. Grant user.read permission to the key."
                         )
+
+                    configured_pets = data.load_config(dd)
+                    accessible_person_ids = imm.accessible_person_ids(account)
+                    configured_person_ids = {
+                        str(pet["person_id"])
+                        for pet in configured_pets.values()
+                        if pet.get("person_id")
+                    }
+                    missing_people = [
+                        name for name, pet in configured_pets.items()
+                        if pet.get("person_id") and str(pet["person_id"]) not in accessible_person_ids
+                    ]
+                    # If none of the configured Immich People are accessible, do not advance
+                    # this account's cursor. A later sharing change can then be retried safely.
+                    if configured_person_ids and not configured_person_ids.intersection(accessible_person_ids):
+                        raise RuntimeError(
+                            "None of the configured pet People are accessible to this account. "
+                            "Share at least one pet Person with Read access before scanning."
+                        )
+
+                    if missing_people:
+                        warning = (
+                            f"{account.name}: People are not shared or readable for "
+                            + ", ".join(missing_people)
+                            + "; predictions for those pets will be skipped."
+                        )
+                        account_warnings.append(warning)
+                        log.warning(warning)
+
                 log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
                 _run_poll_cycle(
                     dd, counts, on_date, cancel, low_conf_out, manual, scan_until, scan_since,
                     account_suffix=imm.account_cursor_suffix(account),
+                    accessible_person_ids=accessible_person_ids,
                 )
                 scanned_accounts.append(account.name)
         except Exception as e:
@@ -178,10 +202,11 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
         "ran_at": datetime.now(timezone.utc).isoformat(),
         "counts": _persisted_counts(counts),
     }
-    if account_errors:
-        payload["warnings"] = account_errors
-        log.warning("Poll cycle partially completed. Scanned: %s. Warnings: %s",
-                    ", ".join(scanned_accounts), "; ".join(account_errors))
+    warnings = account_errors + account_warnings
+    if warnings:
+        payload["warnings"] = warnings
+        log.warning("Poll cycle completed with warnings. Scanned: %s. Warnings: %s",
+                    ", ".join(scanned_accounts), "; ".join(warnings))
     data.write_poll_status(dd, payload)
 
 
@@ -195,6 +220,7 @@ def _run_poll_cycle(
     dd: Path, counts: dict, on_date=None, cancel=None, low_conf_out=None,
     manual: bool = False, scan_until: str | None = None, scan_since: str | None = None,
     account_suffix: str | None = None,
+    accessible_person_ids: set[str] | None = None,
 ) -> None:
     config = data.load_config(dd)
     if not config:
@@ -304,6 +330,20 @@ def _run_poll_cycle(
 
             pet_name, prob = clf_mod.classify(vec, names, clf, scaler)
             cfg = config.get(pet_name, {})
+            person_id = cfg.get("person_id")
+
+            # Keep every pet in the classifier so inaccessible pets still act as
+            # competing classes. Only suppress face writes for a pet whose Immich
+            # Person is not visible to the current account.
+            if (
+                person_id
+                and accessible_person_ids is not None
+                and str(person_id) not in accessible_person_ids
+            ):
+                with _count_lock:
+                    counts["person_access_skipped"] += 1
+                continue
+
             th = threshold if bbox_norm is not None else threshold_fallback
             outcome = classify_outcome(pet_name, prob, time_str, cfg, threshold=th)
 
@@ -324,7 +364,6 @@ def _run_poll_cycle(
                     low_conf_out.append({"asset_id": aid, "pet_name": pet_name, "prob": prob, "date": time_str[:10], "bbox": list(bbox_norm) if bbox_norm is not None else None})
                 continue
 
-            person_id = cfg.get("person_id")
             if not person_id:
                 log.warning(f"Pet '{pet_name}' has no person_id in config.")
                 continue

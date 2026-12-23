@@ -139,12 +139,12 @@ def test_poll_cycle_continues_when_one_account_fails(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(imm, "get_accounts", lambda: accounts)
     monkeypatch.setattr(imm, "get_owner_id", lambda account=None: f"owner-{(account or imm.get_current_account()).index}")
-    monkeypatch.setattr(imm, "missing_shared_pet_people", lambda config, account=None: [])
+    monkeypatch.setattr(imm, "accessible_person_ids", lambda account=None: {"shared-person"})
     monkeypatch.setattr(data, "load_config", lambda dd: {"Dobby": {"person_id": "shared-person"}})
 
     visited = []
 
-    def fake_account_scan(dd, counts, *args, account_suffix=None):
+    def fake_account_scan(dd, counts, *args, account_suffix=None, accessible_person_ids=None):
         account = imm.get_current_account()
         visited.append(account.name)
         if account.index == 1:
@@ -157,3 +157,129 @@ def test_poll_cycle_continues_when_one_account_fails(tmp_path, monkeypatch):
     status = data.load_poll_status(tmp_path)
     assert status["status"] == "idle"
     assert status["warnings"] == ["Primary: primary API temporarily unavailable"]
+
+
+def test_poll_cycle_scans_account_when_only_some_pet_people_are_shared(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import data
+    import immich as imm
+
+    accounts = [
+        SimpleNamespace(index=1, name="Primary", api_key="key-1"),
+        SimpleNamespace(index=2, name="Partner", api_key="key-2"),
+    ]
+    config = {
+        "Sully": {"person_id": "sully-id"},
+        "Brookie": {"person_id": "brookie-id"},
+        "Nico": {"person_id": "nico-id"},
+    }
+    visible_by_account = {
+        1: {"sully-id", "brookie-id", "nico-id"},
+        2: {"sully-id"},
+    }
+    monkeypatch.setattr(imm, "get_accounts", lambda: accounts)
+    monkeypatch.setattr(imm, "get_owner_id", lambda account=None: f"owner-{(account or imm.get_current_account()).index}")
+    monkeypatch.setattr(imm, "accessible_person_ids", lambda account=None: visible_by_account[account.index])
+    monkeypatch.setattr(data, "load_config", lambda dd: config)
+
+    scanned = []
+
+    def fake_account_scan(dd, counts, *args, account_suffix=None, accessible_person_ids=None):
+        account = imm.get_current_account()
+        scanned.append((account.name, accessible_person_ids))
+
+    monkeypatch.setattr(poller, "_run_poll_cycle", fake_account_scan)
+    poller.run_poll_cycle(str(tmp_path), live_counts={})
+
+    assert scanned == [
+        ("Primary", visible_by_account[1]),
+        ("Partner", visible_by_account[2]),
+    ]
+    status = data.load_poll_status(tmp_path)
+    assert status["status"] == "idle"
+    assert status["warnings"] == [
+        "Partner: People are not shared or readable for Brookie, Nico; predictions for those pets will be skipped."
+    ]
+
+
+def test_poll_cycle_does_not_scan_account_when_no_pet_people_are_shared(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import data
+    import immich as imm
+
+    accounts = [
+        SimpleNamespace(index=1, name="Primary", api_key="key-1"),
+        SimpleNamespace(index=2, name="Partner", api_key="key-2"),
+    ]
+    config = {"Sully": {"person_id": "sully-id"}}
+    monkeypatch.setattr(imm, "get_accounts", lambda: accounts)
+    monkeypatch.setattr(imm, "get_owner_id", lambda account=None: f"owner-{(account or imm.get_current_account()).index}")
+    monkeypatch.setattr(imm, "accessible_person_ids", lambda account=None: set() if account.index == 2 else {"sully-id"})
+    monkeypatch.setattr(data, "load_config", lambda dd: config)
+
+    scanned = []
+
+    def fake_account_scan(dd, counts, *args, account_suffix=None, accessible_person_ids=None):
+        scanned.append(imm.get_current_account().name)
+
+    monkeypatch.setattr(poller, "_run_poll_cycle", fake_account_scan)
+    poller.run_poll_cycle(str(tmp_path), live_counts={})
+
+    assert scanned == ["Primary"]
+    status = data.load_poll_status(tmp_path)
+    assert status["status"] == "idle"
+    assert any(
+        "Partner: None of the configured pet People are accessible" in warning
+        for warning in status["warnings"]
+    )
+
+
+
+def test_scan_skips_face_write_for_unshared_person_but_keeps_classifier_class(tmp_path, monkeypatch):
+    from PIL import Image
+    import classifier as clf_mod
+    import data
+    import detector as det
+    import embedder as emb
+    import immich as imm
+    import inference
+
+    monkeypatch.setattr(data, "load_config", lambda dd: {
+        "Sully": {"person_id": "sully-id"},
+        "Brookie": {"person_id": "brookie-id"},
+    })
+    monkeypatch.setattr(data, "load_pet_refs", lambda name, dd: ["ref"])
+    monkeypatch.setattr(data, "load_negatives", lambda dd: [])
+    built = []
+    monkeypatch.setattr(
+        clf_mod, "build_classifier",
+        lambda names, refs, negatives: (built.append(list(names)) or list(names), object(), object()),
+    )
+    monkeypatch.setattr(clf_mod, "classify", lambda *args: ("Brookie", 0.99))
+    monkeypatch.setattr(imm, "fetch_assets_taken_after", lambda since, before: [
+        ("partner-photo", "2026-01-02T00:00:00.000Z")
+    ])
+    monkeypatch.setattr(emb, "fetch_thumbnail", lambda aid: Image.new("RGB", (32, 32)))
+    monkeypatch.setattr(emb, "crop_animals", lambda img, conf: [])
+    monkeypatch.setattr(emb, "embed_image", lambda img: object())
+    monkeypatch.setattr(emb, "store_crops", lambda aid, crops: None)
+    monkeypatch.setattr(emb, "reset_batch_stats", lambda: None)
+    monkeypatch.setattr(emb, "get_avg_batch_size", lambda: 1.0)
+    monkeypatch.setattr(emb, "save_embed_cache", lambda: None)
+    monkeypatch.setattr(inference, "model_error_count", lambda: 0)
+    monkeypatch.setattr(inference, "describe_model_failure", lambda before: None)
+    monkeypatch.setattr(det, "YOLO_CONF", 0.25)
+    monkeypatch.setattr(imm, "fetch_asset_face_person_ids", lambda aid: set())
+    face_writes = []
+    monkeypatch.setattr(imm, "post_face_sync", lambda *args: face_writes.append(args) or "face-id")
+    monkeypatch.setattr(emb, "SCAN_WORKERS", 1)
+
+    counts = {"person_access_skipped": 0}
+    poller._run_poll_cycle(
+        tmp_path, counts, manual=True, scan_since="2026-01-01T00:00:00.000Z",
+        accessible_person_ids={"sully-id"},
+    )
+
+    assert built == [["Sully", "Brookie"]]
+    assert face_writes == []
+    assert counts["person_access_skipped"] == 1
