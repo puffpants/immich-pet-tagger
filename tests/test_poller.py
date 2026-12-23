@@ -202,11 +202,10 @@ def test_poll_cycle_scans_account_when_only_some_pet_people_are_shared(tmp_path,
     ]
 
 
-def test_poll_cycle_does_not_advance_account_when_no_pet_people_are_shared(tmp_path, monkeypatch):
+def test_poll_cycle_does_not_scan_account_when_no_pet_people_are_shared(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import data
     import immich as imm
-    import pytest
 
     accounts = [
         SimpleNamespace(index=1, name="Primary", api_key="key-1"),
@@ -224,13 +223,15 @@ def test_poll_cycle_does_not_advance_account_when_no_pet_people_are_shared(tmp_p
         scanned.append(imm.get_current_account().name)
 
     monkeypatch.setattr(poller, "_run_poll_cycle", fake_account_scan)
-    with pytest.raises(RuntimeError, match="No configured Immich account could be scanned"):
-        poller.run_poll_cycle(str(tmp_path), live_counts={})
+    poller.run_poll_cycle(str(tmp_path), live_counts={})
 
     assert scanned == ["Primary"]
     status = data.load_poll_status(tmp_path)
-    assert status["status"] == "error"
-    assert "Partner: None of the configured pet People are accessible" in status["error"]
+    assert status["status"] == "idle"
+    assert any(
+        "Partner: None of the configured pet People are accessible" in warning
+        for warning in status["warnings"]
+    )
 
 
 
