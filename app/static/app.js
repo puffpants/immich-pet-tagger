@@ -46,7 +46,7 @@ async function refreshState() {
         const warning = missing.length > 0 || !!a.person_access_error;
         const state = !a.connected ? 'disconnected' : (warning ? 'warning' : 'connected');
         const email = a.email ? ' · ' + escapeHtml(a.email) : '';
-        const people = missing.length ? ' · Not shared: ' + missing.map(escapeHtml).join(', ') : '';
+        const people = missing.length ? ' · Not shared (skipped for this account): ' + missing.map(escapeHtml).join(', ') : '';
         const accessError = a.person_access_error ? ' · ' + escapeHtml(a.person_access_error) : '';
         return `<span class="account-chip ${state}"><span class="account-dot"></span>${escapeHtml(a.name)}${email}${people}${accessError}</span>`;
       }).join('');
