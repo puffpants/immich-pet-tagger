@@ -160,6 +160,14 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
                         name for name, pet in configured_pets.items()
                         if pet.get("person_id") and str(pet["person_id"]) not in accessible_person_ids
                     ]
+                    # If none of the configured Immich People are accessible, do not advance
+                    # this account's cursor. A later sharing change can then be retried safely.
+                    if configured_person_ids and not configured_person_ids.intersection(accessible_person_ids):
+                        raise RuntimeError(
+                            "None of the configured pet People are accessible to this account. "
+                            "Share at least one pet Person with Read access before scanning."
+                        )
+
                     if missing_people:
                         warning = (
                             f"{account.name}: People are not shared or readable for "
@@ -168,14 +176,6 @@ def run_poll_cycle(data_dir: str, on_date=None, cancel=None, low_conf_out=None, 
                         )
                         account_warnings.append(warning)
                         log.warning(warning)
-
-                    # If none of the configured Immich People are accessible, do not advance
-                    # this account's cursor. A later sharing change can then be retried safely.
-                    if configured_person_ids and not configured_person_ids.intersection(accessible_person_ids):
-                        raise RuntimeError(
-                            "None of the configured pet People are accessible to this account. "
-                            "Share at least one pet Person with Read access before scanning."
-                        )
 
                 log.info("Scanning Immich account %s (owner=%s)", account.name, owner_id or "unverified")
                 _run_poll_cycle(
